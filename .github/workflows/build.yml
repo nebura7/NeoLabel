@@ -1,0 +1,126 @@
+# Builds and tests NeoLabel on GitHub's macOS runners.
+#
+# - Every push and pull request: build the app and run the unit tests.
+# - A tag like v1.0.0: also build a Release, zip it and create a DRAFT
+#   GitHub release, which is checked and published by hand.
+#
+# Signing: with the five secrets below, the release is signed with a
+# Developer ID and notarized by Apple, so it opens without warnings. Without
+# them, the zip is only ad-hoc signed and macOS warns when it is opened.
+#
+#   DEVELOPER_ID_P12           Developer ID Application certificate (.p12), base64
+#   DEVELOPER_ID_P12_PASSWORD  password of that .p12 file
+#   APPLE_ID                   Apple ID e-mail of the developer account
+#   APPLE_TEAM_ID              10 character team ID
+#   APPLE_APP_PASSWORD         app-specific password (appleid.apple.com)
+#
+# Only GitHub's own actions are used, no third party actions.
+# The UI tests are not run here: they need a real Mac with CUPS printers.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select newest Xcode 26
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+
+      - name: Unit tests
+        working-directory: NeoLabel
+        run: |
+          xcodebuild test -project NeoLabel.xcodeproj -scheme NeoLabel \
+            -destination 'platform=macOS' -only-testing:NeoLabelTests \
+            CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-26
+    permissions:
+      contents: write   # needed to create the draft release
+    env:
+      HAS_SIGNING: ${{ secrets.DEVELOPER_ID_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select newest Xcode 26
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+
+      - name: Import Developer ID certificate
+        if: env.HAS_SIGNING == 'true'
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+
+      - name: Build Release
+        working-directory: NeoLabel
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ "$HAS_SIGNING" = "true" ]; then
+            # Notarization also needs the Hardened Runtime; the project has it on.
+            SIGNING=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=Developer ID Application"
+                     DEVELOPMENT_TEAM="$APPLE_TEAM_ID" OTHER_CODE_SIGN_FLAGS=--timestamp)
+          else
+            SIGNING=(CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+          fi
+          xcodebuild build -project NeoLabel.xcodeproj -scheme NeoLabel -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/build" "${SIGNING[@]}"
+          cp -R "$RUNNER_TEMP/build/Build/Products/Release/NeoLabel.app" "$RUNNER_TEMP/"
+
+      - name: Notarize
+        if: env.HAS_SIGNING == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          cd "$RUNNER_TEMP"
+          ditto -c -k --keepParent NeoLabel.app notarize.zip
+          xcrun notarytool submit notarize.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple NeoLabel.app
+
+      - name: Zip and checksum
+        run: |
+          cd "$RUNNER_TEMP"
+          ditto -c -k --keepParent NeoLabel.app "NeoLabel-$GITHUB_REF_NAME.zip"
+          shasum -a 256 "NeoLabel-$GITHUB_REF_NAME.zip" > "NeoLabel-$GITHUB_REF_NAME.zip.sha256"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$HAS_SIGNING" = "true" ]; then
+            NOTE="Signed with Developer ID and notarized by Apple."
+          else
+            NOTE="Not notarized. macOS blocks the first start: open System Settings > Privacy & Security, then Open Anyway (needs an admin password)."
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --generate-notes \
+            --title "NeoLabel $GITHUB_REF_NAME" --notes "$NOTE" \
+            "$RUNNER_TEMP/NeoLabel-$GITHUB_REF_NAME.zip" "$RUNNER_TEMP/NeoLabel-$GITHUB_REF_NAME.zip.sha256"
